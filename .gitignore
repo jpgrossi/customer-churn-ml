@@ -1,5 +1,6 @@
-# Entorno virtual
+# Entornos virtuales
 .venv/
+.venv-drift/
 
 # Datos (se versionan con DVC, no con Git)
 data/raw/*.csv
@@ -20,7 +21,7 @@ __pycache__/
 # Sistema operativo
 .DS_Store
 Thumbs.db
-data/production/
+data/production/*.csv
 data/scoring/
 mlflow.db
 mlruns/

@@ -27,7 +27,8 @@ El dataset esta versionado con DVC, con remote configurado en DagsHub. No se enc
 
 ## Estructura del proyecto
 
-- `data/raw/` - Dataset, versionado con DVC
+- `data/raw/` - Dataset historico, versionado con DVC
+- `data/production/` - Clientes actuales sin target, para el analisis de drift, versionado con DVC
 - `notebooks/` - Exploracion y analisis (EDA)
 - `src/config.py` - Constantes: columnas, semillas, nombre del modelo y umbrales de riesgo
 - `src/data/` - Carga y particion de datos
@@ -35,10 +36,14 @@ El dataset esta versionado con DVC, con remote configurado en DagsHub. No se enc
 - `src/training/train.py` - Entrena los 6 modelos y los registra como runs en MLflow
 - `src/training/register_model.py` - Registra el modelo elegido en el Model Registry
 - `scripts/risk_thresholds.py` - Analisis que justifica los umbrales de riesgo
+- `scripts/drift_report.py` - Reporte de drift con Evidently
+- `scripts/prediction_drift.py` - Comparacion de las predicciones del modelo entre historico y produccion
+- `reports/` - Reporte HTML de drift
 - `app/` - API de inferencia (FastAPI)
 - `tests/` - Tests con pytest
 - `.env.example` - Plantilla de variables de entorno, sin secretos
 - `requirements.txt` - Dependencias del proyecto
+- `requirements-drift.txt` - Dependencias del analisis de drift (entorno separado)
 
 ## Instalacion
 
@@ -211,6 +216,67 @@ pytest -v
 
 **Limitacion:** los tests que usan el modelo lo descargan de DagsHub, por lo que necesitan conexion a internet y el `.env` configurado.
 
+## Monitoreo de drift
+
+Se compara el dataset historico (referencia, sin `Churn` ni `customerID`) contra 2500 clientes actuales de produccion (`data/production/customer_churn_current.csv`, versionado con DVC).
+
+Evidently 0.6.7 necesita numpy menor a 2.1 y el proyecto usa numpy 2.5.3 (la version con la que se entreno el modelo). Por eso el reporte de drift corre en un entorno virtual separado, sin tocar las dependencias de la API:
+
+```
+python -m venv .venv-drift
+.venv-drift\Scripts\activate
+pip install -r requirements-drift.txt
+python -m scripts.drift_report
+```
+
+Genera `reports/drift_report.html`. El impacto en las predicciones se mide con el entorno principal, porque necesita cargar el modelo:
+
+```
+python -m scripts.prediction_drift
+```
+
+### Resultado
+
+Evidently detecta drift en **11 de 19 variables (58%)** y declara drift del dataset (umbral: 50% de las variables). Usa distancia de Wasserstein normalizada para las numericas y distancia de Jensen-Shannon para las categoricas, con umbral 0.1.
+
+| Variable | Referencia | Produccion | Score |
+|---|---|---|---|
+| MonthlyCharges (media) | 68.2 | 80.3 | 0.486 |
+| tenure (media) | 35.2 meses | 26.2 meses | 0.477 |
+| TotalCharges (media) | 2312 | 2044 | 0.170 |
+| InternetService = Fiber optic | 44.9% | 58.6% | 0.116 |
+| Contract = Month-to-month | 54.1% | 66.5% | 0.106 |
+| Contract = Two year | 24.4% | 13.5% | |
+| Servicios adicionales (OnlineSecurity, TechSupport, Streaming, etc.) | | | 0.10 a 0.12 |
+
+Sin drift: gender, SeniorCitizen, Partner, Dependents, PhoneService, MultipleLines, PaymentMethod y PaperlessBilling.
+
+### Interpretacion
+
+- Las 11 variables con drift responden a 4 cambios de fondo. Los 6 servicios adicionales cambian sobre todo porque la categoria "No internet service" bajo de 22% a 11.4%, que es el mismo cambio de `InternetService`. `TotalCharges` acompana a `tenure` y `MonthlyCharges`. Los cambios reales son: mas fibra optica, mas contratos mes a mes, clientes mas nuevos y cargos mensuales mas altos.
+- Todos van hacia el perfil de mayor riesgo de abandono que se vio en el EDA (contrato mes a mes, fibra, poca antiguedad).
+- No hay categorias nuevas y los rangos numericos son casi los mismos que en entrenamiento (`MonthlyCharges` llega a 118.7 contra un maximo historico de 114.4). El modelo puede procesar los datos sin errores; el cambio es de proporciones, no de formato.
+
+### Impacto en el modelo
+
+| | Historico | Produccion |
+|---|---|---|
+| Probabilidad media de churn | 0.421 | 0.635 |
+| Clientes predichos "Yes" | 39.5% | 69.8% |
+| Nivel LOW | 51.3% | 22.5% |
+| Nivel MEDIUM | 26.7% | 27.1% |
+| Nivel HIGH | 22.0% | 50.4% |
+
+En el historico el modelo predice mas "Yes" (39.5%) que el churn real (26.4%) porque usa `class_weight="balanced"` para priorizar el recall. En produccion la proporcion de clientes HIGH se duplica.
+
+### Accion propuesta
+
+No reentrenar por ahora. Los datos de produccion no tienen `Churn`, asi que reentrenar hoy seria volver a usar el historico y daria el mismo modelo. La accion es investigar y medir:
+
+1. **Investigar la causa con el negocio:** si hubo una campana de fibra, un canal nuevo de captacion o cambios de precios, el cambio en la cartera es real y es esperable que el modelo prediga mas abandono. En ese caso no es un error del modelo sino una alerta para el negocio.
+2. **Medir la performance cuando haya etiquetas:** cuando se sepa que clientes de este grupo abandonaron, calcular recall y precision y compararlos con los de validacion (0.723 y 0.481). Si el recall cae, reentrenar incluyendo los datos nuevos.
+3. **Revisar el uso de los niveles de riesgo:** con el 50% de los clientes en HIGH, el nivel deja de servir para priorizar si el equipo de retencion no puede contactar a todos. Revisar los umbrales con el equipo de retencion.
+
 ## Decisiones tecnicas
 
 - **MLflow 2 (2.22.5) en lugar de MLflow 3:** MLflow 3 guarda los modelos en una seccion nueva ("logged models") que el servidor de DagsHub no maneja, y el Model Registry no encontraba el modelo dentro del run. Con MLflow 2 el modelo se guarda dentro del run y el registro funciona.
@@ -244,3 +310,13 @@ Clonar el proyecto en una ruta corta (por ejemplo `C:\Proyectos\customer-churn-m
 ### Error 401 al conectar con MLflow
 
 Revisar usuario y token en `.env`. El token de DagsHub tiene 40 caracteres; un espacio de mas al copiarlo provoca el error.
+
+### dvc status -c muestra "new" para un archivo que ya esta en DagsHub
+
+Ocurre cuando el token guardado en `.dvc/config.local` ya no es valido (por ejemplo, despues de regenerarlo en DagsHub). DVC no puede consultar el remote y muestra el archivo como si faltara subirlo. Actualizar el token:
+
+```
+dvc remote modify origin --local password <token>
+```
+
+Despues, `dvc status -c` debe mostrar "Cache and remote 'origin' are in sync".
