@@ -14,7 +14,7 @@ Sistema de prediccion de abandono de clientes (churn) para una empresa de teleco
 
 - **Entrega 1 (tag `entrega-1`):** proyecto reproducible con Git/GitHub, pipeline de scikit-learn y dataset versionado con DVC/DagsHub. Por indicacion del profesor, MLflow y Model Registry quedaron para la etapa siguiente.
 - **Entrega 2 (tag `entrega-2`):** experimentos en MLflow, modelo registrado en Model Registry, API de inferencia con FastAPI/Pydantic y tests con pytest. Por indicacion del profesor, se entrega sin Docker.
-- **Entrega final (release `v1.0.0`):** imagen Docker con Compose, CI/CD con GitHub Actions, publicacion en GitHub Container Registry (GHCR), deployment en un servidor Linux, logging estructurado y monitoreo de drift con Evidently.
+- **Entrega final (release `v1.0.1`):** imagen Docker con Compose, CI/CD con GitHub Actions, publicacion en GitHub Container Registry (GHCR), deployment en un servidor Linux, logging estructurado y monitoreo de drift con Evidently.
 
 ## Flujo completo
 
@@ -45,8 +45,8 @@ El dataset esta versionado con DVC, con remote configurado en DagsHub. No se enc
 - `src/training/train.py` - Entrena los 6 modelos y los registra como runs en MLflow
 - `src/training/register_model.py` - Registra el modelo elegido en el Model Registry
 - `scripts/risk_thresholds.py` - Analisis que justifica los umbrales de riesgo
-- `scripts/drift_report.py` - Reporte de drift con Evidently
-- `scripts/prediction_drift.py` - Comparacion de las predicciones del modelo entre historico y produccion
+- `monitoring/drift_report.py` - Reporte de drift con Evidently
+- `monitoring/prediction_drift.py` - Comparacion de las predicciones del modelo entre historico y produccion
 - `reports/` - Reporte HTML de drift
 - `app/` - API de inferencia (FastAPI), con logging en `app/logger.py`
 - `tests/` - Tests con pytest
@@ -74,8 +74,13 @@ Importante: clonar en una ruta corta (por ejemplo `C:\Proyectos\customer-churn-m
 2. Crear y activar el entorno virtual:
 
 ```
+# Windows
 py -3.12 -m venv .venv
 .venv\Scripts\activate
+
+# Linux / Mac
+python3.12 -m venv .venv
+source .venv/bin/activate
 ```
 
 3. Instalar dependencias:
@@ -84,9 +89,9 @@ py -3.12 -m venv .venv
 pip install -r requirements.txt
 ```
 
-4. Configurar las credenciales de MLflow: copiar `.env.example` como `.env` y completar usuario y token de DagsHub. El token se genera en DagsHub (Settings > Tokens). El archivo `.env` esta en `.gitignore` y nunca se sube al repositorio.
+4. Crear el archivo `.env` a partir de la plantilla (`copy .env.example .env` en Windows, `cp .env.example .env` en Linux/Mac). Para levantar la API y correr los tests alcanza con la plantilla tal cual: el modelo del Model Registry de DagsHub se lee sin credenciales. Usuario y token de DagsHub (Settings > Tokens) solo hacen falta para registrar runs o modelos en DagsHub; en ese caso se completan las lineas comentadas. El archivo `.env` esta en `.gitignore` y nunca se sube al repositorio.
 
-5. Configurar DVC con las mismas credenciales y recuperar el dataset:
+5. Recuperar el dataset con DVC. El remote de DagsHub pide usuario y token de DagsHub para descargar:
 
 ```
 dvc remote modify origin --local auth basic
@@ -119,6 +124,8 @@ El entrenamiento se ejecuta desde consola, sin depender de un notebook:
 ```
 python -m src.training.train
 ```
+
+Registrar runs en el DagsHub del proyecto requiere usuario y token con permiso de escritura. Para reproducir el entrenamiento sin esos permisos, se puede usar un MLflow local poniendo en `.env` la linea `MLFLOW_TRACKING_URI=file:./mlruns` (la carpeta `mlruns/` esta en `.gitignore`). Verificado: con la misma particion y semilla se obtienen las mismas metricas que en DagsHub (por ejemplo, `logreg_balanced` con recall 0.723 y ROC-AUC 0.812).
 
 Cada run registra parametros, metricas (accuracy, precision, recall, F1, ROC-AUC), la matriz de confusion, el pipeline completo y tags de trazabilidad: `git_sha` (commit del codigo) y `dataset_md5` (version del dataset segun el archivo DVC). Todos los runs usan la misma particion (80/20 estratificada, `random_state=42`), para que la comparacion sea justa.
 
@@ -231,7 +238,27 @@ pytest -v
 - `test_inference.py`: carga del modelo, clases conocidas, contrato de la prediccion, `TotalCharges` vacio y bordes de los umbrales de riesgo.
 - `test_api.py`: `/health`, `/predict` con un cliente valido, `request_id` unico por pedido, header `X-Request-ID` igual al del body, registro de la prediccion en el log, cinco tipos de valores invalidos y un campo faltante (todos deben devolver 422).
 
-**Limitacion:** los tests que usan el modelo lo descargan de DagsHub, por lo que necesitan conexion a internet y el `.env` configurado.
+Los tests que usan el modelo lo descargan del Model Registry de DagsHub: necesitan conexion a internet y el `.env` creado a partir de `.env.example` (no hacen falta credenciales).
+
+## Ejecucion local con Docker Compose
+
+Cualquier persona con Docker (Docker Desktop en Windows/Mac o Docker Engine en Linux) puede levantar el servicio sin credenciales, porque la imagen publicada en GHCR es publica y el modelo se lee sin autenticacion:
+
+```
+git clone https://github.com/jpgrossi/customer-churn-ml.git
+cd customer-churn-ml
+cp .env.example .env
+docker compose up -d
+```
+
+Despues de unos segundos (la API descarga el modelo al arrancar), abrir http://localhost:8000/docs. Para detenerlo: `docker compose down`. Con `IMAGE_TAG=latest` en `.env` se usa la ultima release; se puede fijar una version concreta, por ejemplo `IMAGE_TAG=v1.0.1`.
+
+Para construir la imagen desde el codigo en lugar de descargarla:
+
+```
+docker build -t customer-churn-api:local .
+docker run --rm -p 8000:8000 --env-file .env customer-churn-api:local
+```
 
 ## Docker
 
@@ -289,7 +316,7 @@ Servidor: maquina virtual Ubuntu Server 26.04 LTS en VirtualBox, con Docker Engi
 
 ### 1. Login en GHCR (una sola vez)
 
-La imagen es privada. En GitHub se crea un token classic (Settings > Developer settings > Personal access tokens > Tokens (classic)) con un unico permiso: `read:packages`. En el servidor:
+La imagen `ghcr.io/jpgrossi/customer-churn-ml` es publica, por lo que `docker pull` funciona sin login. El login solo hace falta si el paquete se configura como privado. En ese caso, en GitHub se crea un token classic (Settings > Developer settings > Personal access tokens > Tokens (classic)) con un unico permiso, `read:packages`, y en el servidor:
 
 ```
 docker login ghcr.io -u <usuario_de_github>
@@ -307,7 +334,7 @@ nano .env
 chmod 600 .env
 ```
 
-En `.env` completar usuario y token de DagsHub, y en `IMAGE_TAG` la version a desplegar (por ejemplo `v1.0.0`). `chmod 600` deja el archivo legible solo para el usuario.
+En `.env` poner en `IMAGE_TAG` la version a desplegar (por ejemplo `v1.0.1`). Usuario y token de DagsHub son opcionales para el servicio. `chmod 600` deja el archivo legible solo para el usuario.
 
 ### 3. Arranque
 
@@ -405,13 +432,15 @@ Evidently 0.6.7 necesita numpy menor a 2.1 y el proyecto usa numpy 2.5.3 (la ver
 python -m venv .venv-drift
 .venv-drift\Scripts\activate
 pip install -r requirements-drift.txt
-python -m scripts.drift_report
+python -m monitoring.drift_report
 ```
+
+(En Linux/Mac, activar con `source .venv-drift/bin/activate`.) Los datos de produccion se descargan con `dvc pull`.
 
 Genera `reports/drift_report.html`. El impacto en las predicciones se mide con el entorno principal, porque necesita cargar el modelo:
 
 ```
-python -m scripts.prediction_drift
+python -m monitoring.prediction_drift
 ```
 
 ### Resultado
@@ -466,6 +495,15 @@ No reentrenar por ahora. Los datos de produccion no tienen `Churn`, asi que reen
 - **Deployment desde GHCR y no build en el servidor:** se despliega exactamente la imagen que paso los tests en CI.
 - **Servidor en una maquina virtual:** Docker Desktop no se pudo instalar en el equipo de desarrollo (Windows sin las funciones de virtualizacion que necesita), por eso se uso una VM Ubuntu Server en VirtualBox con Docker Engine. La VM cumple el rol de servidor Linux del deployment.
 - **Entorno separado para el drift:** Evidently 0.6.7 necesita numpy menor a 2.1, incompatible con la version del proyecto.
+
+## Limitaciones conocidas y proximos pasos
+
+- **Servidor:** el deployment corre en una maquina virtual local con una sola replica del servicio. En un entorno real se usaria un servidor o VM en la nube, con HTTPS y mas de una replica.
+- **Dependencia de DagsHub:** la API descarga el modelo al arrancar; si DagsHub no responde, el servicio queda en 503 hasta reiniciarse. Una mejora seria guardar una copia local del modelo como respaldo.
+- **Sin etiquetas en produccion:** el drift se mide sobre las variables de entrada y las predicciones, pero no hay datos reales de abandono para medir recall y precision en produccion.
+- **Monitoreo manual:** los logs y el healthcheck se revisan con `docker compose`. No se agrego Prometheus, Grafana ni alertas automaticas, que la consigna no exige; serian el paso siguiente para un servicio con trafico real.
+- **Validacion del modelo:** la comparacion de modelos usa una unica particion de test; habria que confirmarla con validacion cruzada.
+- **Logs:** no registran los datos de entrada del cliente. Si se quisiera reentrenar con datos de produccion, habria que guardarlos aparte, cuidando la privacidad.
 
 ## Solucion de problemas
 
