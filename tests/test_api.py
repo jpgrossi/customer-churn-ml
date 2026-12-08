@@ -29,6 +29,20 @@ def test_cada_pedido_tiene_un_request_id_distinto(client, cliente_valido):
     assert primera["request_id"] != segunda["request_id"]
 
 
+def test_header_request_id_coincide_con_la_respuesta(client, cliente_valido):
+    respuesta = client.post("/predict", json=cliente_valido)
+
+    assert respuesta.headers["X-Request-ID"] == respuesta.json()["request_id"]
+
+
+def test_predict_queda_registrado_en_el_log(client, cliente_valido, caplog):
+    caplog.set_level("INFO", logger="churn-api")
+    respuesta = client.post("/predict", json=cliente_valido)
+
+    assert '"event": "prediccion"' in caplog.text
+    assert respuesta.json()["request_id"] in caplog.text
+
+
 @pytest.mark.parametrize("campo, valor_invalido", [
     ("tenure", -1),
     ("Contract", "Weekly"),
