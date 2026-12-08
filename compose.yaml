@@ -1,7 +1,7 @@
 services:
   api:
-    build: .
-    image: customer-churn-api:local
+    # Imagen publicada en GHCR por GitHub Actions (IMAGE_TAG se define en .env)
+    image: ghcr.io/jpgrossi/customer-churn-ml:${IMAGE_TAG:-latest}
     container_name: churn-api
     # Credenciales de DagsHub desde el archivo .env del host
     env_file: .env
