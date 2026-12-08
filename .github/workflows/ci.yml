@@ -1,0 +1,79 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGEN: ghcr.io/${{ github.repository }}
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del codigo
+        uses: actions/checkout@v4
+
+      - name: Instalar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      # Los tests descargan el modelo de DagsHub, por eso necesitan las credenciales
+      - name: Correr tests
+        env:
+          MLFLOW_TRACKING_URI: https://dagshub.com/jpgrossi/customer-churn-ml.mlflow
+          MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+          MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+        run: pytest -v
+
+  docker:
+    # Solo se ejecuta si los tests pasaron
+    needs: tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del codigo
+        uses: actions/checkout@v4
+
+      # En un tag se usa el nombre del tag (v1.0.0); en main, el commit (sha-xxxxxxx)
+      - name: Definir version de la imagen
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "VERSION=${{ github.ref_name }}" >> $GITHUB_ENV
+          else
+            echo "VERSION=sha-${GITHUB_SHA::7}" >> $GITHUB_ENV
+          fi
+
+      - name: Construir imagen
+        run: |
+          docker build \
+            --build-arg APP_VERSION=$VERSION \
+            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
+            --label org.opencontainers.image.revision=$GITHUB_SHA \
+            -t $IMAGEN:$VERSION .
+
+      - name: Login en GHCR
+        if: github.event_name != 'pull_request'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      - name: Publicar imagen en GHCR
+        if: github.event_name != 'pull_request'
+        run: docker push $IMAGEN:$VERSION
+
+      # Solo las versiones publicadas con tag se marcan como latest
+      - name: Publicar tag latest
+        if: github.ref_type == 'tag'
+        run: |
+          docker tag $IMAGEN:$VERSION $IMAGEN:latest
+          docker push $IMAGEN:latest
