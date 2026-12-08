@@ -1,0 +1,10 @@
+services:
+  api:
+    build: .
+    image: customer-churn-api:local
+    container_name: churn-api
+    # Credenciales de DagsHub desde el archivo .env del host
+    env_file: .env
+    ports:
+      - "8000:8000"
+    restart: unless-stopped

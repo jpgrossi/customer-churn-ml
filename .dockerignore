@@ -1,0 +1,24 @@
+# Secretos
+.env
+
+# Entorno virtual y cache de Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Git y DVC
+.git/
+.dvc/
+
+# Datos, modelos locales y MLflow local
+data/
+models/
+mlruns/
+mlflow.db
+
+# Archivos que no usa la API
+notebooks/
+tests/
+scripts/
+reports/
