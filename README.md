@@ -14,6 +14,15 @@ Sistema de prediccion de abandono de clientes (churn) para una empresa de teleco
 
 - **Entrega 1 (tag `entrega-1`):** proyecto reproducible con Git/GitHub, pipeline de scikit-learn y dataset versionado con DVC/DagsHub. Por indicacion del profesor, MLflow y Model Registry quedaron para la etapa siguiente.
 - **Entrega 2 (tag `entrega-2`):** experimentos en MLflow, modelo registrado en Model Registry, API de inferencia con FastAPI/Pydantic y tests con pytest. Por indicacion del profesor, se entrega sin Docker.
+- **Entrega final (release `v1.0.0`):** imagen Docker con Compose, CI/CD con GitHub Actions, publicacion en GitHub Container Registry (GHCR), deployment en un servidor Linux, logging estructurado y monitoreo de drift con Evidently.
+
+## Flujo completo
+
+```
+git push -> GitHub Actions -> pytest -> docker build -> GHCR -> docker pull (servidor Linux) -> docker compose up -d
+```
+
+Cada cambio en `main` se testea y se publica como imagen en GHCR. El servidor no compila nada: descarga la imagen ya testeada y la levanta con Docker Compose. Al arrancar, la API descarga el modelo del Model Registry de DagsHub.
 
 ## Problema de negocio
 
@@ -39,10 +48,14 @@ El dataset esta versionado con DVC, con remote configurado en DagsHub. No se enc
 - `scripts/drift_report.py` - Reporte de drift con Evidently
 - `scripts/prediction_drift.py` - Comparacion de las predicciones del modelo entre historico y produccion
 - `reports/` - Reporte HTML de drift
-- `app/` - API de inferencia (FastAPI)
+- `app/` - API de inferencia (FastAPI), con logging en `app/logger.py`
 - `tests/` - Tests con pytest
+- `Dockerfile` y `.dockerignore` - Imagen de la API
+- `compose.yaml` - Levanta la API desde la imagen publicada en GHCR
+- `.github/workflows/ci.yml` - Pipeline de CI/CD
 - `.env.example` - Plantilla de variables de entorno, sin secretos
-- `requirements.txt` - Dependencias del proyecto
+- `requirements-api.txt` - Dependencias que necesita la API (las instala la imagen Docker)
+- `requirements.txt` - Dependencias del proyecto completo (incluye las de la API, mas DVC y pytest)
 - `requirements-drift.txt` - Dependencias del analisis de drift (entorno separado)
 
 ## Instalacion
@@ -166,11 +179,13 @@ uvicorn app.main:app --reload
 
 Documentacion interactiva (Swagger): http://127.0.0.1:8000/docs
 
-**GET /health** - Indica si el servicio esta listo y que version del modelo tiene cargada. Responde 503 si el modelo no pudo cargarse.
+**GET /health** - Indica si el servicio esta listo, que version del modelo tiene cargada y que version de la aplicacion esta corriendo. Responde 503 si el modelo no pudo cargarse.
 
 ```json
-{"status": "ok", "model_version": "1"}
+{"status": "ok", "model_version": "1", "app_version": "v1.0.0"}
 ```
+
+`app_version` vale `dev` cuando la API corre en local, y el tag de la imagen (`v1.0.0` o `sha-xxxxxxx`) cuando corre en Docker.
 
 **POST /predict** - Recibe las 19 caracteristicas de un cliente y devuelve la prediccion.
 
@@ -199,6 +214,8 @@ Ejemplo de respuesta:
 }
 ```
 
+El `request_id` tambien se devuelve en el header `X-Request-ID` de todas las respuestas, incluidos los errores, para poder buscar ese request en los logs.
+
 Validacion con Pydantic: categorias permitidas por columna, `tenure >= 0`, `MonthlyCharges > 0` y `TotalCharges >= 0` (puede venir vacio; el pipeline lo imputa). Un request invalido devuelve **422** indicando el campo y el motivo, sin llegar al modelo.
 
 Estructura de `app/`: `main.py` (rutas HTTP), `schemas.py` (contratos de entrada y salida), `model_loader.py` (carga desde el Registry) e `inference.py` (prediccion y nivel de riesgo, independiente de HTTP). El modelo se carga una sola vez, al arrancar la API.
@@ -209,12 +226,174 @@ Estructura de `app/`: `main.py` (rutas HTTP), `schemas.py` (contratos de entrada
 pytest -v
 ```
 
-19 tests en `tests/`:
+21 tests en `tests/`:
 
 - `test_inference.py`: carga del modelo, clases conocidas, contrato de la prediccion, `TotalCharges` vacio y bordes de los umbrales de riesgo.
-- `test_api.py`: `/health`, `/predict` con un cliente valido, `request_id` unico por pedido, cinco tipos de valores invalidos y un campo faltante (todos deben devolver 422).
+- `test_api.py`: `/health`, `/predict` con un cliente valido, `request_id` unico por pedido, header `X-Request-ID` igual al del body, registro de la prediccion en el log, cinco tipos de valores invalidos y un campo faltante (todos deben devolver 422).
 
 **Limitacion:** los tests que usan el modelo lo descargan de DagsHub, por lo que necesitan conexion a internet y el `.env` configurado.
+
+## Docker
+
+`Dockerfile`:
+
+- Base `python:3.12-slim`.
+- Instala solo `requirements-api.txt` (sin DVC, Jupyter ni pytest), antes de copiar el codigo para aprovechar la cache de capas.
+- Copia `app/` y `src/`.
+- Corre con un usuario sin permisos de administrador (`appuser`).
+- Recibe `APP_VERSION` en el build (el tag de la imagen) y la expone en `/health` y en los logs.
+- Arranca `uvicorn` en el puerto 8000.
+
+**El modelo no esta dentro de la imagen.** Al arrancar, la API resuelve el alias `candidate` en el Model Registry de DagsHub y descarga esa version. La misma imagen sirve aunque cambie el modelo, y la version cargada queda registrada.
+
+**La imagen no tiene secretos.** `.dockerignore` excluye `.env`, y las credenciales se pasan en tiempo de ejecucion con `env_file: .env` desde el host.
+
+`compose.yaml` levanta el servicio `api`:
+
+- Imagen `ghcr.io/jpgrossi/customer-churn-ml:${IMAGE_TAG}` (la version se elige en el `.env` del servidor).
+- Puerto 8000 publicado en el host.
+- `restart: unless-stopped`: si el contenedor se cae o el servidor se reinicia, vuelve a arrancar solo.
+- `healthcheck`: cada 30 segundos consulta `/health`; tras 3 fallos el contenedor figura como `unhealthy`.
+- Rotacion de logs: maximo 3 archivos de 10 MB.
+
+Para construir la imagen en local (sin GHCR):
+
+```
+docker build -t customer-churn-api:local .
+```
+
+## CI/CD con GitHub Actions
+
+Workflow en `.github/workflows/ci.yml`. Se ejecuta en cada push a `main`, en cada tag `v*` y en los pull requests a `main`.
+
+| Job | Pasos |
+|---|---|
+| `tests` | Checkout, Python 3.12, `pip install -r requirements.txt`, `pytest -v` |
+| `docker` | Solo si `tests` paso (`needs: tests`). Build de la imagen, login en GHCR y push |
+
+Si un test falla, el job `docker` no se ejecuta y no se publica ninguna imagen.
+
+Tags que se publican en `ghcr.io/jpgrossi/customer-churn-ml`:
+
+| Evento | Tag de la imagen |
+|---|---|
+| Push a `main` | `sha-` + 7 caracteres del commit (por ejemplo `sha-ae6d11c`) |
+| Tag `v1.0.0` | `v1.0.0` y `latest` |
+| Pull request | Se construye pero no se publica |
+
+Secretos del repositorio (Settings > Secrets and variables > Actions): `MLFLOW_TRACKING_USERNAME` y `MLFLOW_TRACKING_PASSWORD`, porque los tests descargan el modelo de DagsHub. Para publicar en GHCR se usa el `GITHUB_TOKEN` automatico con permiso `packages: write`.
+
+## Deployment (runbook)
+
+Servidor: maquina virtual Ubuntu Server 26.04 LTS en VirtualBox, con Docker Engine y el plugin de Docker Compose instalados desde el repositorio oficial de Docker. Acceso por SSH. VirtualBox reenvia el puerto 2222 del equipo al 22 de la VM (SSH) y el 8000 al 8000 (API).
+
+### 1. Login en GHCR (una sola vez)
+
+La imagen es privada. En GitHub se crea un token classic (Settings > Developer settings > Personal access tokens > Tokens (classic)) con un unico permiso: `read:packages`. En el servidor:
+
+```
+docker login ghcr.io -u <usuario_de_github>
+```
+
+Pegar el token cuando pide la contrasena. Debe responder `Login Succeeded`.
+
+### 2. Configuracion (una sola vez)
+
+```
+git clone https://github.com/jpgrossi/customer-churn-ml.git
+cd customer-churn-ml
+cp .env.example .env
+nano .env
+chmod 600 .env
+```
+
+En `.env` completar usuario y token de DagsHub, y en `IMAGE_TAG` la version a desplegar (por ejemplo `v1.0.0`). `chmod 600` deja el archivo legible solo para el usuario.
+
+### 3. Arranque
+
+```
+docker compose pull
+docker compose up -d
+```
+
+`pull` descarga la imagen de GHCR y `up -d` levanta el contenedor en segundo plano. La API tarda unos segundos en descargar el modelo.
+
+### 4. Estado
+
+```
+docker compose ps
+curl http://localhost:8000/health
+```
+
+`docker compose ps` debe mostrar `Up (healthy)`. `/health` debe devolver `status: ok` con la version del modelo y de la aplicacion.
+
+### 5. Logs
+
+```
+docker compose logs -f
+docker compose logs --tail 50
+docker compose logs | grep '"level": "ERROR"'
+```
+
+`-f` muestra los logs en vivo (salir con Ctrl+C).
+
+### 6. Detener
+
+```
+docker compose stop
+docker compose down
+```
+
+`stop` detiene el contenedor y `down` ademas lo elimina junto con su red. En ambos casos se vuelve a levantar con `docker compose up -d`.
+
+### 7. Actualizar a una version nueva
+
+```
+git pull
+nano .env
+docker compose pull
+docker compose up -d
+curl http://localhost:8000/health
+```
+
+`git pull` trae cambios en `compose.yaml`, si los hay. En `.env` se cambia `IMAGE_TAG` por la version nueva. `up -d` reemplaza el contenedor por uno con la imagen nueva, y `/health` confirma la version en `app_version`.
+
+**Rollback:** el mismo procedimiento, poniendo en `IMAGE_TAG` la version anterior.
+
+## Logging y observabilidad
+
+La API escribe una linea JSON por evento en la salida estandar, que Docker guarda y muestra con `docker compose logs`. Cada request recibe un `request_id` (UUID), que se devuelve en la respuesta y en el header `X-Request-ID`.
+
+| Evento | Nivel | Campos principales |
+|---|---|---|
+| `inicio_servicio` | INFO | `app_version`, `model_name`, `model_alias` |
+| `modelo_cargado` | INFO | `model_version`, `load_time_ms` |
+| `error_carga_modelo` | ERROR | `error` |
+| `prediccion` | INFO | `request_id`, `model_version`, `prediction`, `probability`, `risk_level`, `inference_time_ms` |
+| `request` | INFO / WARNING (4xx) / ERROR (5xx) | `request_id`, `method`, `path`, `status_code`, `latency_ms`, `model_version`, `app_version` |
+| `error_interno` | ERROR | `request_id`, `path`, `error` |
+
+Ejemplo:
+
+```json
+{"timestamp": "2026-12-08T20:49:57.653205+00:00", "level": "INFO", "event": "request", "request_id": "29552431-77ca-47f1-87c4-0e3538112c28", "method": "POST", "path": "/predict", "status_code": 200, "latency_ms": 285.9, "model_version": "1", "app_version": "sha-ae6d11c"}
+```
+
+No se registran los datos de entrada del cliente, solo el resultado. Los `/health` exitosos tampoco se registran, para que el healthcheck no llene el log.
+
+### Como se detectan los problemas
+
+- **Servicio caido:** `docker compose ps` muestra `unhealthy`, `Restarting` o `Exited`; `/health` responde 503 o no responde; en el log aparece `error_carga_modelo`.
+- **Errores HTTP:** lineas `request` con nivel `WARNING` (4xx, por ejemplo datos invalidos) o `ERROR` (5xx). Un aumento de esas lineas indica un problema en los clientes o en el servicio.
+- **Aumento de latencia:** se sigue `latency_ms` en los eventos `request`. Si sube la latencia pero `inference_time_ms` no, el problema no esta en el modelo sino en el servidor o la red.
+
+## Trazabilidad
+
+Para cualquier prediccion, el log permite reconstruir de donde salio:
+
+1. Con el `request_id` se encuentra la linea del log, que indica `app_version` y `model_version`.
+2. `app_version` es el tag de la imagen. `v1.0.0` corresponde a la release y `sha-xxxxxxx` a un commit; en GitHub Actions esta la ejecucion que testeo ese commit y publico la imagen en GHCR.
+3. `model_version` es la version de `CustomerChurnModel` en el Model Registry de DagsHub (alias `candidate`). Esa version apunta al run de MLflow que la entreno (`22a9815163114e4592c049c3b77c0130`), con sus parametros, metricas y los tags `git_sha` y `dataset_md5`, que identifican el codigo y el dataset (versionado con DVC).
 
 ## Monitoreo de drift
 
@@ -282,6 +461,11 @@ No reentrenar por ahora. Los datos de produccion no tienen `Churn`, asi que reen
 - **MLflow 2 (2.22.5) en lugar de MLflow 3:** MLflow 3 guarda los modelos en una seccion nueva ("logged models") que el servidor de DagsHub no maneja, y el Model Registry no encontraba el modelo dentro del run. Con MLflow 2 el modelo se guarda dentro del run y el registro funciona.
 - **Python 3.12:** version estable, compatible con todas las dependencias.
 - **requirements.txt con dependencias directas:** solo los paquetes que usa el proyecto, con versiones fijas. Se quitaron paquetes exclusivos de Windows, para que la instalacion funcione tambien en Linux/Docker. Verificado instalando en un entorno limpio y corriendo los tests.
+- **requirements-api.txt separado:** la imagen Docker instala solo lo que usa la API. Es mas chica, se construye mas rapido y tiene menos superficie de ataque. `requirements.txt` lo incluye con `-r`, asi las versiones estan en un solo lugar.
+- **Modelo descargado al arrancar, no incluido en la imagen:** la imagen no depende de la version del modelo y la version cargada queda registrada en el Registry y en los logs. Como contrapartida, el servidor necesita internet y credenciales de DagsHub.
+- **Deployment desde GHCR y no build en el servidor:** se despliega exactamente la imagen que paso los tests en CI.
+- **Servidor en una maquina virtual:** Docker Desktop no se pudo instalar en el equipo de desarrollo (Windows sin las funciones de virtualizacion que necesita), por eso se uso una VM Ubuntu Server en VirtualBox con Docker Engine. La VM cumple el rol de servidor Linux del deployment.
+- **Entorno separado para el drift:** Evidently 0.6.7 necesita numpy menor a 2.1, incompatible con la version del proyecto.
 
 ## Solucion de problemas
 
