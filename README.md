@@ -14,7 +14,7 @@ Sistema de prediccion de abandono de clientes (churn) para una empresa de teleco
 
 - **Entrega 1 (tag `entrega-1`):** proyecto reproducible con Git/GitHub, pipeline de scikit-learn y dataset versionado con DVC/DagsHub. Por indicacion del profesor, MLflow y Model Registry quedaron para la etapa siguiente.
 - **Entrega 2 (tag `entrega-2`):** experimentos en MLflow, modelo registrado en Model Registry, API de inferencia con FastAPI/Pydantic y tests con pytest. Por indicacion del profesor, se entrega sin Docker.
-- **Entrega final (release `v1.0.1`):** imagen Docker con Compose, CI/CD con GitHub Actions, publicacion en GitHub Container Registry (GHCR), deployment en un servidor Linux, logging estructurado y monitoreo de drift con Evidently.
+- **Entrega final (release `v1.0.2`):** imagen Docker con Compose, CI/CD con GitHub Actions, publicacion en GitHub Container Registry (GHCR), deployment en un servidor Linux, logging estructurado y monitoreo de drift con Evidently.
 
 ## Flujo completo
 
@@ -23,6 +23,39 @@ git push -> GitHub Actions -> pytest -> docker build -> GHCR -> docker pull (ser
 ```
 
 Cada cambio en `main` se testea y se publica como imagen en GHCR. El servidor no compila nada: descarga la imagen ya testeada y la levanta con Docker Compose. Al arrancar, la API descarga el modelo del Model Registry de DagsHub.
+
+## Verificar el proyecto sin credenciales
+
+Todo lo necesario para revisar y reproducir el proyecto es publico y no requiere cuentas ni tokens:
+
+| Que | Donde |
+|---|---|
+| Codigo | https://github.com/jpgrossi/customer-churn-ml (release evaluada: `v1.0.2`) |
+| Experimentos y Model Registry | https://dagshub.com/jpgrossi/customer-churn-ml.mlflow (experimento `churn-classification`, modelo `CustomerChurnModel`) |
+| Imagen Docker | `ghcr.io/jpgrossi/customer-churn-ml:v1.0.2` |
+| Reporte de drift | `reports/drift_report.html` (abrir en el navegador) |
+
+Pasos para reproducirlo, despues de clonar, crear el entorno virtual y copiar `.env.example` como `.env` (ver Instalacion):
+
+1. **Datos.** `dvc pull` pide usuario y token de DagsHub. Sin cuenta, los mismos archivos se descargan por link directo (en PowerShell usar `curl.exe`):
+
+```
+curl -L -o data/raw/customer_churn_historical.csv https://dagshub.com/jpgrossi/customer-churn-ml/raw/main/data/raw/customer_churn_historical.csv
+curl -L -o data/production/customer_churn_current.csv https://dagshub.com/jpgrossi/customer-churn-ml/raw/main/data/production/customer_churn_current.csv
+```
+
+Para comprobar que son exactamente los archivos versionados, su md5 tiene que coincidir con el de los archivos `.dvc`: `178571792c566f067e3d16b5fb913026` (historico) y `18ee7405c7a46e2a2a524b1926732557` (produccion).
+
+```
+certutil -hashfile data\raw\customer_churn_historical.csv MD5     # Windows
+md5sum data/raw/customer_churn_historical.csv                     # Linux
+md5 data/raw/customer_churn_historical.csv                        # Mac
+```
+
+2. **Tests:** `pytest -v` (21 tests).
+3. **Entrenamiento:** poner `MLFLOW_TRACKING_URI=file:./mlruns` en `.env` y correr `python -m src.training.train`. Se obtienen las mismas metricas que en DagsHub (ver "Experimentos").
+4. **Drift:** ver "Monitoreo de drift" (`python -m monitoring.drift_report` en el entorno `.venv-drift`).
+5. **API:** `docker compose up -d` y abrir http://localhost:8000/docs (ver "Ejecucion local con Docker Compose").
 
 ## Problema de negocio
 
@@ -251,7 +284,7 @@ cp .env.example .env
 docker compose up -d
 ```
 
-Despues de unos segundos (la API descarga el modelo al arrancar), abrir http://localhost:8000/docs. Para detenerlo: `docker compose down`. Con `IMAGE_TAG=latest` en `.env` se usa la ultima release; se puede fijar una version concreta, por ejemplo `IMAGE_TAG=v1.0.1`.
+Despues de unos segundos (la API descarga el modelo al arrancar), abrir http://localhost:8000/docs. Para detenerlo: `docker compose down`. Con `IMAGE_TAG=latest` en `.env` se usa la ultima release; se puede fijar una version concreta, por ejemplo `IMAGE_TAG=v1.0.2`.
 
 Para construir la imagen desde el codigo en lugar de descargarla:
 
@@ -334,7 +367,7 @@ nano .env
 chmod 600 .env
 ```
 
-En `.env` poner en `IMAGE_TAG` la version a desplegar (por ejemplo `v1.0.1`). Usuario y token de DagsHub son opcionales para el servicio. `chmod 600` deja el archivo legible solo para el usuario.
+En `.env` poner en `IMAGE_TAG` la version a desplegar (por ejemplo `v1.0.2`). Usuario y token de DagsHub son opcionales para el servicio. `chmod 600` deja el archivo legible solo para el usuario.
 
 ### 3. Arranque
 
